@@ -244,7 +244,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function readHtmlInTab(url) {
+function abortedError() {
+  return new Error('TAB_ABORTED');
+}
+
+function readHtmlInTab(url, options = {}) {
+  const signal = options.signal || null;
   let host = 'unknown';
 
   try {
@@ -256,6 +261,11 @@ function readHtmlInTab(url) {
   const linkedIn = host === 'linkedin.com' || host.endsWith('.linkedin.com');
   const previous = tabReadQueues.get(host) || Promise.resolve();
   const run = previous.then(async () => {
+    // A read given up while it waited in the queue never opens its tab.
+    if (signal?.aborted) {
+      throw abortedError();
+    }
+
     if (linkedIn && lastLinkedInTabAt) {
       const wait = 1500 - (Date.now() - lastLinkedInTabAt);
 
@@ -265,7 +275,7 @@ function readHtmlInTab(url) {
     }
 
     try {
-      return await readHtmlInTabNow(url);
+      return await readHtmlInTabNow(url, signal);
     } finally {
       if (linkedIn) {
         lastLinkedInTabAt = Date.now();
@@ -277,10 +287,14 @@ function readHtmlInTab(url) {
   return run;
 }
 
-function readHtmlInTabNow(url) {
+// With a signal, aborting closes the hidden tab at once instead of leaving it
+// open until its own timeout, where it would hold up the next read of the
+// same host.
+function readHtmlInTabNow(url, signal = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let tabId = null;
+    const onAbort = () => finish(abortedError());
 
     const finish = (error, html) => {
       if (settled) {
@@ -289,6 +303,7 @@ function readHtmlInTabNow(url) {
 
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
       chrome.tabs.onUpdated.removeListener(onUpdated);
 
       if (tabId != null) {
@@ -390,10 +405,24 @@ function readHtmlInTabNow(url) {
       scrape();
     }
 
+    if (signal?.aborted) {
+      finish(abortedError());
+      return;
+    }
+
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.create({ url, active: false }, (tab) => {
       if (chrome.runtime.lastError || !tab?.id) {
         finish(new Error(chrome.runtime.lastError?.message || 'TAB_FAILED'));
+        return;
+      }
+
+      // Given up before the tab existed: close it now.
+      if (settled) {
+        chrome.tabs.remove(tab.id, () => {
+          chrome.runtime.lastError;
+        });
         return;
       }
 
@@ -412,8 +441,13 @@ async function loadAllowedText(url, options = {}) {
   let status = 0;
   let finalUrl = url;
 
+  const timeout = AbortSignal.timeout(8000);
+  const fetchSignal = options.signal && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([timeout, options.signal])
+    : timeout;
+
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const response = await fetch(url, { signal: fetchSignal });
     status = response.status;
     finalUrl = response.url || url;
     fetched = await response.text();
@@ -449,8 +483,12 @@ async function loadAllowedText(url, options = {}) {
     throw new Error(sawBlocked ? 'LINKEDIN_BLOCKED' : 'FETCH_FAILED');
   }
 
+  if (options.signal?.aborted) {
+    throw abortedError();
+  }
+
   try {
-    const page = await readHtmlInTab(url);
+    const page = await readHtmlInTab(url, { signal: options.signal });
     console.info('[GHD] fetch', {
       url,
       status: 200,
@@ -539,7 +577,7 @@ async function inviteFailure(response) {
   return 'invite_invalid';
 }
 
-async function cachedSearchHtml(query, key, ttlMs) {
+async function cachedSearchHtml(query, key, ttlMs, options = {}) {
   const tools = self.GhdFetch;
   const cache = tools.createHtmlCache(storageAdapter(), ttlMs);
   const cached = await cache.get(key);
@@ -549,8 +587,12 @@ async function cachedSearchHtml(query, key, ttlMs) {
   }
 
   for (const engine of tools.searchEngines(query)) {
+    if (options.signal?.aborted) {
+      return '';
+    }
+
     try {
-      const page = await loadAllowedText(engine.url, { skipTab: false });
+      const page = await loadAllowedText(engine.url, { skipTab: false, signal: options.signal });
 
       if (page?.text && engine.validator(page.text)) {
         const html = page.text.slice(0, 80000);
@@ -575,12 +617,24 @@ function repostStorageKey(body) {
   return `linkedin_repost_v2_${slug(body.company)}_${slug(body.title)}_${slug(body.locationNormalized || body.location)}`;
 }
 
-async function repostHtml(body) {
+// How long one browser repost search may run. When it is over, the search
+// stops and its hidden DuckDuckGo tab is closed.
+const REPOST_SEARCH_LIMIT_MS = 4000;
+// How long the repost request waits for that search. Past this it is sent
+// without HTML and the server searches with Tavily. The browser search keeps
+// running to its own limit, and a page it finds late is cached for the next
+// check of the same job.
+const REPOST_HTML_WAIT_MS = 1000;
+// Repost searches running now, by storage key. A rerun of the same job joins
+// the running search instead of queueing a second tab behind it.
+const repostSearches = new Map();
+
+function repostSearchRequest(body) {
   const title = String(body.title || '').replace(/["<>]/g, '').trim();
   const company = String(body.company || '').replace(/["<>]/g, '').trim();
 
   if (!title || !company) {
-    return '';
+    return null;
   }
 
   let location = String(body.locationNormalized || body.location || '').replace(/["<>]/g, '').trim();
@@ -589,14 +643,41 @@ async function repostHtml(body) {
   if (escapedCompany) {
     location = location.replace(new RegExp(`^${escapedCompany}(?![A-Za-z0-9])[\\s·•|–—-]*`, 'i'), '').trim();
   }
-  const tools = self.GhdFetch;
+
   // Same query as repostQuery() in lib/server/reposts.js. Unquoted title,
   // company, and city. The service worker cannot import that module.
-  return cachedSearchHtml(
-    [title, company, location].filter(Boolean).join(' '),
-    repostStorageKey({ ...body, locationNormalized: location }),
-    tools.SEARCH_TTL_MS
-  );
+  return {
+    query: [title, company, location].filter(Boolean).join(' '),
+    key: repostStorageKey({ ...body, locationNormalized: location })
+  };
+}
+
+function repostHtml(body) {
+  const request = repostSearchRequest(body);
+
+  if (!request) {
+    return Promise.resolve('');
+  }
+
+  const running = repostSearches.get(request.key);
+
+  if (running) {
+    return running;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REPOST_SEARCH_LIMIT_MS);
+  const search = cachedSearchHtml(request.query, request.key, self.GhdFetch.SEARCH_TTL_MS, {
+    signal: controller.signal
+  })
+    .catch(() => '')
+    .finally(() => {
+      clearTimeout(timer);
+      repostSearches.delete(request.key);
+    });
+
+  repostSearches.set(request.key, search);
+  return search;
 }
 
 function capHtml(work, limitMs) {
@@ -643,7 +724,7 @@ async function enrichReposts(message) {
   const body = message.body || {};
   const started = performance.now();
   const prefetchStarted = performance.now();
-  const reposts = await capHtml(repostHtml(body), 4000).catch(() => '');
+  const reposts = await capHtml(repostHtml(body), REPOST_HTML_WAIT_MS).catch(() => '');
   const prefetchMs = Math.round(performance.now() - prefetchStarted);
   const apiStarted = performance.now();
   const base = await apiBase();

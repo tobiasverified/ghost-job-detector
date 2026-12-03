@@ -73,6 +73,9 @@
   let detailObserverTimer = null;
   let urlTimer = null;
   let lastAnalyzedKey = '';
+  // Set once a job from the current detail read reaches publishJob, so the
+  // last retry does not report a read failure for a job already shown.
+  let detailPublished = false;
   let lastDescriptionLength = 0;
   let lastSalaryLength = 0;
   let identityKey = '';
@@ -979,46 +982,74 @@
     return logDetailRoot(fallback ? 'lightDom' : 'none', fallback);
   }
 
+  // What the last extractDetailJob call found, for the read-failure log.
+  const EMPTY_DETAIL_READ = { titleFound: false, companyFound: false, title: '', titleSource: '', companySource: '' };
+  let lastDetailRead = EMPTY_DETAIL_READ;
+
+  function matchedSelectorGroups() {
+    const groups = [];
+
+    if (firstWithText(PLATFORM_SELECTORS, 30)) {
+      groups.push('platform');
+    }
+
+    if (firstWithText(RAIL_SELECTORS, 30)) {
+      groups.push('rail');
+    }
+
+    if (firstWithText(ARTICLE_SELECTORS, 40)) {
+      groups.push('article');
+    }
+
+    if (densestBlock()) {
+      groups.push('densestBlock');
+    }
+
+    return groups.length ? groups : ['none'];
+  }
+
+  // One line when no job could be read after the last retry. It carries the
+  // path (never the query string), the page kind, which selector groups
+  // matched, whether title and company were found, which source produced
+  // each, and the title text (job titles are public). No other page text.
+  function reportDetailReadFailure() {
+    console.info('[GHD] detail read failed', {
+      path: location.pathname,
+      kind: pageInfo().kind,
+      groups: matchedSelectorGroups(),
+      titleFound: lastDetailRead.titleFound,
+      companyFound: lastDetailRead.companyFound,
+      titleSource: lastDetailRead.titleSource || 'none',
+      companySource: lastDetailRead.companySource || 'none',
+      title: lastDetailRead.title
+    });
+    globalThis.GhdWidget?.showReadFailure?.();
+  }
+
   function extractDetailJob() {
     const info = pageInfo();
     const root = detailRoot() || (info.kind === 'detail' ? document : null);
+    lastDetailRead = EMPTY_DETAIL_READ;
 
     if (!root) {
       return null;
     }
 
     const jsonLdJob = getJsonLdJob();
-    const title =
-      getFirstText([
-        'h1.top-card-layout__title',
-        'h1.jobs-unified-top-card__job-title',
-        'h2.jobs-unified-top-card__job-title',
-        'h1.job-details-jobs-unified-top-card__job-title',
-        'h2.job-details-jobs-unified-top-card__job-title',
-        '.jobs-unified-top-card h1',
-        '.jobs-unified-top-card h2',
-        'h1[class*="job-title"]',
-        'h2[class*="job-title"]',
-        'h1',
-        'h2'
-      ], root) || cleanText(jsonLdJob?.title);
-    const company =
-      pageApi.companyFromPrimary(getFirstText([
-        '.top-card-layout__second-subline a[href*="/company/"]',
-        '.top-card-layout__card a[href*="/company/"]',
-        '.jobs-unified-top-card__company-name a',
-        '.jobs-unified-top-card__company-name',
-        '.job-details-jobs-unified-top-card__company-name a',
-        '.job-details-jobs-unified-top-card__company-name',
-        '.job-details-jobs-unified-top-card__primary-description a',
-        'a[data-tracking-control-name*="org-name"]',
-        'a[href*="/company/"]'
-      ], root)) ||
-      cleanText(
-        typeof jsonLdJob?.hiringOrganization === 'string'
-          ? jsonLdJob.hiringOrganization
-          : jsonLdJob?.hiringOrganization?.name
-      );
+    const header = pageApi.readLinkedInDetailHeader({
+      root,
+      doc: document,
+      jsonLdJob,
+      pageText: root.innerText || root.textContent || ''
+    });
+    const { title, company } = header;
+    lastDetailRead = {
+      titleFound: Boolean(title),
+      companyFound: Boolean(company),
+      title: String(title || '').slice(0, 200),
+      titleSource: header.titleSource,
+      companySource: header.companySource
+    };
     const descriptionRead = readDescription(root, jsonLdJob);
     const description = descriptionRead.text;
     const pay = readPayRange(root, jsonLdJob);
@@ -1382,6 +1413,7 @@
   }
 
   async function publishJob(job, finalAttempt) {
+    detailPublished = true;
     const next = pageInfo().kind === 'search' ? withSearchOpenJobs(job) : job;
     const description = String(next.description || '').trim();
     const salary = String(next.salary || '').trim();
@@ -1440,11 +1472,20 @@
   function extractDetailWithRetry() {
     clearRetries();
 
+    detailPublished = false;
     const attempt = async (finalAttempt) => {
       const job = extractDetailJob();
 
       if (job && detailMatchesSelection(job)) {
         await publishJob(job, finalAttempt);
+        return;
+      }
+
+      const info = pageInfo();
+      const jobOnScreen = info.kind === 'detail' || (info.kind === 'search' && Boolean(info.jobId));
+
+      if (finalAttempt && !job && !detailPublished && jobOnScreen) {
+        reportDetailReadFailure();
       }
     };
 

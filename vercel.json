@@ -3,6 +3,7 @@
   "buildCommand": "exit 0",
   "outputDirectory": "public",
   "public": false,
+  "regions": ["pdx1"],
   "functions": {
     "api/analyze-job.js": { "maxDuration": 15 },
     "api/company-rating.js": { "maxDuration": 15 },

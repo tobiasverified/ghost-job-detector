@@ -51,5 +51,5 @@ test('the widget title uses the same ghost without a circle', () => {
   const ghostMarkup = widget.slice(widget.indexOf('function ghostSvg'), widget.indexOf('function titleBar'));
   assert.equal(ghostMarkup.includes('stroke'), false);
   assert.equal(widget.includes('ghostSvg(16)'), true);
-  assert.equal(widget.split('${titleBar()}').length - 1, 4);
+  assert.equal(widget.split('${titleBar()}').length - 1, 5);
 });

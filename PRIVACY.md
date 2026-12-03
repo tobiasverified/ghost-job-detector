@@ -1,6 +1,6 @@
 # Ghost Job Detector Privacy Policy
 
-Last updated: 2026-10-08
+Last updated: 2026-11-11
 
 Ghost Job Detector is a browser extension that estimates how likely a job posting on LinkedIn or Workday is to be a "ghost job." This policy describes what the extension and its hosted backend do with data. If you run your own backend, this policy does not cover that server; the operator of that server decides what it keeps.
 
@@ -20,7 +20,7 @@ The extension runs on LinkedIn and Workday job pages and reads the job's title, 
 
 ## What is sent to our backend
 
-**When you click "Run full check":** the job's title, company, description, salary, URL, host, platform, job ID, posted label, location, and company slug are sent to our backend, along with any open-role and headcount figures the extension captured. Search-results pages that your browser fetched from DuckDuckGo (used to look for reposts) are also sent. The full LinkedIn or Workday page HTML is not sent.
+**When you click "Run full check":** the job's title, company, description, salary, URL, host, platform, job ID, posted label, location, and company slug are sent to our backend, along with any open-role and headcount figures the extension captured. Search-results pages that your browser fetched from DuckDuckGo (used to look for reposts) are also sent if they are ready within about a second. If they are not, our backend runs the same repost search through Tavily instead. The full LinkedIn or Workday page HTML is not sent.
 
 **Before you click, on some pages:** when the employer's name on the page is not a normal company name (for example, a short Workday site name or an acronym), the extension sends the company name and an excerpt of the job description (up to about 8,000 characters, of which about 1,000 are used) to our backend so it can work out the employer's real name. This can happen when a page loads, without you clicking anything. Normal LinkedIn company names do not trigger it.
 
